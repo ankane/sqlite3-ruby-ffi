@@ -1,3 +1,7 @@
+## 0.2.2 (unreleased)
+
+- Synced with sqlite3-ruby 2.11.0
+
 ## 0.2.1 (2026-10-27)
 
 - Synced with sqlite3-ruby 2.10.2

@@ -214,6 +214,13 @@ module SQLite3
       attach_function :sqlite3_value_text, [:pointer], :pointer
       attach_function :sqlite3_value_type, [:pointer], :int
 
+      HAVE_SQLITE3_COLUMN_DATABASE_NAME = begin
+        attach_function :sqlite3_column_database_name, [:pointer, :int], :string
+        true
+      rescue ::FFI::NotFoundError
+        false
+      end
+
       HAVE_SQLITE3_DB_NAME = begin
         attach_function :sqlite3_db_name, [:pointer, :int], :pointer
         true

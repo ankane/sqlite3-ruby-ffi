@@ -1,10 +1,12 @@
 module SQLite3
   class Statement
     def prepare(db, sql)
+      sql = FFI.string_value(sql).dup.freeze
+
       @db_ctx = db.instance_variable_get(:@ctx)
       @db_ctx.stmt_deadline = nil
 
-      sql_cstr = FFI.string_value(sql)
+      sql_cstr = sql
       sql_len = FFI.rstring_lenint(sql)
 
       db = @db_ctx.db
@@ -19,7 +21,7 @@ module SQLite3
         raise callback_state
       end
 
-      FFI.check_prepare(db, status, sql)
+      FFI.check_prepare(db, status, sql_cstr)
 
       tail.read_pointer.read_string.force_encoding(Encoding::UTF_8)
     end
@@ -60,10 +62,11 @@ module SQLite3
       end
 
       length = FFI::CApi.sqlite3_column_count(stmt)
-      list = []
 
       case value
       when FFI::CApi::SQLITE_ROW
+        values = []
+
         length.times do |i|
           case FFI::CApi.sqlite3_column_type(stmt, i)
           when FFI::CApi::SQLITE_INTEGER
@@ -86,16 +89,51 @@ module SQLite3
           else
             raise RuntimeError, "bad type"
           end
-          list << val
+
+          values[i] = val
         end
+
+        list = values
       else
         FFI::CApi.sqlite3_reset(stmt)
         @done = false
         FFI.check(FFI::CApi.sqlite3_db_handle(stmt), value)
+        list = []
       end
 
       list.freeze
       list
+    end
+
+    def to_a
+      rows = []
+
+      while (!(row = step).nil?)
+        rows << row
+      end
+
+      rows
+    end
+
+    def to_a_hash
+      rows = []
+      columns = nil
+
+      while (!(row = step).nil?)
+        hash = {}
+
+        if columns.nil?
+          columns = self.columns
+        end
+
+        columns.size.times do |i|
+          hash[columns[i]] = row[i]
+        end
+
+        rows << hash
+      end
+
+      rows
     end
 
     def bind_param(key, value)
@@ -122,7 +160,7 @@ module SQLite3
         elsif value.encoding == Encoding::UTF_16LE || value.encoding == Encoding::UTF_16BE
           status = FFI::CApi.sqlite3_bind_text16(@stmt, index, value, FFI.rstring_lenint(value), FFI::CApi::SQLITE_TRANSIENT)
         else
-          if value.encoding != Encoding::UTF_8 && value.encoding != Encoding::US_ASCII
+          if value.encoding != Encoding::UTF_8 && !value.ascii_only?
             value = value.encode(Encoding::UTF_8)
           end
           status = FFI::CApi.sqlite3_bind_text(@stmt, index, +value, FFI.rstring_lenint(value), FFI::CApi::SQLITE_TRANSIENT)
@@ -130,7 +168,11 @@ module SQLite3
       when Float
         status = FFI::CApi.sqlite3_bind_double(@stmt, index, value)
       when Integer
-        status = FFI::CApi.sqlite3_bind_int64(@stmt, index, value)
+        if value >= FFI::INT64_MIN && value <= FFI::INT64_MAX
+          status = FFI::CApi.sqlite3_bind_int64(@stmt, index, value)
+        else
+          status = FFI::CApi.sqlite3_bind_double(@stmt, index, value.to_f)
+        end
       when NilClass
         status = FFI::CApi.sqlite3_bind_null(@stmt, index)
       else
@@ -249,6 +291,23 @@ module SQLite3
       end
 
       FFI::CApi.sqlite3_stmt_status(@stmt, stat_type, 0)
+    end
+
+    def memused
+      require_live_db
+      require_open_stmt
+
+      FFI::CApi.sqlite3_stmt_status(@stmt, FFI::CApi::SQLITE_STMTSTATUS_MEMUSED, 0)
+    end
+
+    if FFI::CApi::HAVE_SQLITE3_COLUMN_DATABASE_NAME
+      def database_name(index)
+        require_live_db
+        require_open_stmt
+
+        name = FFI::CApi.sqlite3_column_database_name(@stmt, index.to_int)
+        name ? name.force_encoding(Encoding::UTF_8) : nil
+      end
     end
 
     def sql

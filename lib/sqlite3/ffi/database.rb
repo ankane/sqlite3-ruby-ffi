@@ -1,6 +1,7 @@
 module SQLite3
   class Database
     def close
+      backup_require_idle
       close_or_discard_db
       self
     end
@@ -35,6 +36,8 @@ module SQLite3
     end
 
     def statement_timeout=(milliseconds)
+      require_open_db
+
       @ctx.stmt_timeout = milliseconds.to_i
       n = milliseconds.to_i == 0 ? -1 : 1000
       FFI::CApi.sqlite3_progress_handler(@ctx.db, n, FFI::STATEMENT_TIMEOUT, FFI.wrap(@ctx))
@@ -162,7 +165,8 @@ module SQLite3
     def exec_batch(sql, results_as_hash)
       require_open_db
 
-      sql_cstr = FFI.string_value(sql)
+      sql = FFI.string_value(sql).dup.freeze
+      sql_cstr = sql
       @ctx.stmt_deadline = nil
 
       callback_ary = []
@@ -200,7 +204,15 @@ module SQLite3
           raise SQLite3::Exception, "unable to serialize database \"%s\"" % [z_schema || "main"]
         end
         if data.null? && size > 0
-          raise NoMemoryError, "failed to allocate %d bytes for serialization" % [size]
+          probe = FFI::CApi.sqlite3_malloc64(size)
+          if probe.null?
+            raise NoMemoryError, "failed to allocate %d bytes for serialization" % [size]
+          end
+          FFI::CApi.sqlite3_free(probe)
+
+          error = SQLite3::IOException.new("unable to serialize database \"%s\": failed to read a page" % [z_schema ? z_schema : "main"])
+          error.instance_variable_set(:@code, FFI::CApi::SQLITE_IOERR)
+          raise error
         end
 
         result = data.read_bytes(size)
@@ -217,6 +229,10 @@ module SQLite3
         z_schema = db_name.nil? ? nil : FFI.string_value_cstr(db_name)
         sz_db = data.bytesize
 
+        if @ctx.backups
+          raise SQLite3::BusyException, "cannot deserialize while a backup to this connection is unfinished"
+        end
+
         sz_buf = sz_db + 20
         p_data = FFI::CApi.sqlite3_malloc64(sz_buf)
         if p_data.null?
@@ -225,7 +241,9 @@ module SQLite3
         p_data.put_bytes(0, data)
         p_data.put_bytes(sz_db, "\x00"*(sz_buf - sz_db))
 
+        @ctx.deserializing += 1
         status = FFI::CApi.sqlite3_deserialize(@ctx.db, z_schema, p_data, sz_db, sz_db, FFI::CApi::SQLITE_DESERIALIZE_FREEONCLOSE | FFI::CApi::SQLITE_DESERIALIZE_RESIZEABLE)
+        @ctx.deserializing -= 1
 
         FFI.check(@ctx.db, status)
         self
@@ -248,6 +266,8 @@ module SQLite3
 
     def discard_db
       sfile = ::FFI::MemoryPointer.new(:pointer)
+
+      backup_finish_all(true)
 
       FFI::CApi.sqlite3_db_release_memory(@ctx.db)
 
@@ -279,6 +299,7 @@ module SQLite3
     def close_or_discard_db
       unless @ctx&.db.nil?
         if @ctx.readonly || @ctx.owner == Process.pid
+          backup_finish_all(false)
           @ctx.db.free
           @ctx.db = nil
         else
@@ -389,6 +410,31 @@ module SQLite3
       @ctx.aggregators = aggregators
 
       self
+    end
+
+    def backup_require_idle
+      b = @ctx.backups
+      while !b.nil?
+        if b.instance_variable_get(:@in_step)
+          raise SQLite3::Exception, "cannot close a database while a backup to it is running a step"
+        end
+        b = b.instance_variable_get(:@next)
+      end
+    end
+
+    def backup_finish_all(discard)
+      b = @ctx.backups
+      while !b.nil?
+        nxt = b.instance_variable_get(:@next)
+        if !discard
+          FFI::CApi.sqlite3_backup_finish(b.instance_variable_get(:@p))
+        end
+        b.instance_variable_set(:@p, nil)
+        b.instance_variable_set(:@dst_ctx, nil)
+        b.instance_variable_set(:@next, nil)
+        b = nxt
+      end
+      @ctx.backups = nil
     end
   end
 end

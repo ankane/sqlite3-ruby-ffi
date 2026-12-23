@@ -32,6 +32,10 @@ module SQLite3
     FFI::CApi.sqlite3_threadsafe
   end
 
+  def self.ractor_safe?
+    false
+  end
+
   def self.sqlcipher?
     false
   end
@@ -54,9 +58,9 @@ module SQLite3
     }
   end
 
-  SQLITE_VERSION = FFI::CApi.sqlite3_libversion
+  SQLITE_VERSION = FFI::CApi.sqlite3_libversion.freeze
   SQLITE_VERSION_NUMBER = FFI::CApi.sqlite3_libversion_number
-  SQLITE_LOADED_VERSION = FFI::CApi.sqlite3_libversion
+  SQLITE_LOADED_VERSION = FFI::CApi.sqlite3_libversion.freeze
   SQLITE_PACKAGED_LIBRARIES = false
   SQLITE_PRECOMPILED_LIBRARIES = false
 end

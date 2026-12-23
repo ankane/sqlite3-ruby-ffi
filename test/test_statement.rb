@@ -137,6 +137,24 @@ module SQLite3
       stmt.close
     end
 
+    def test_database_name_of_expression_column
+      stmt = @db.prepare("select 1")
+      skip("database_name is not defined") unless stmt.respond_to?(:database_name)
+
+      assert_nil stmt.database_name(0)
+      stmt.close
+    end
+
+    def test_database_name_of_out_of_range_column
+      @db.execute("create table foo(text BLOB)")
+      stmt = @db.prepare("select text from foo")
+      skip("database_name is not defined") unless stmt.respond_to?(:database_name)
+
+      assert_nil stmt.database_name(-1)
+      assert_nil stmt.database_name(1)
+      stmt.close
+    end
+
     def test_prepare_blob
       @db.execute("create table foo(text BLOB)")
       stmt = @db.prepare("insert into foo(text) values (?)")
@@ -199,6 +217,56 @@ module SQLite3
       stmt.each { |x| result = x }
       assert_equal ["hello"], result
       stmt.close
+    end
+
+    def test_bind_invalid_utf8_as_text
+      ["\xff", "\xe2\x82"].each do |value|
+        @db.prepare("select typeof(?), ?") do |stmt|
+          stmt.bind_params(value, value)
+          type, text = stmt.step
+          assert_equal "text", type
+          assert_equal value.bytes, text.bytes
+          assert_equal Encoding::UTF_8, text.encoding
+        end
+      end
+    end
+
+    def test_bind_invalid_us_ascii_text_raises
+      @db.prepare("select ?") do |stmt|
+        assert_raises(Encoding::InvalidByteSequenceError) do
+          stmt.bind_param(1, "\xff".b.force_encoding(Encoding::US_ASCII))
+        end
+      end
+    end
+
+    def test_bind_text_does_not_allocate
+      skip("allocation counts are CRuby-specific") unless RUBY_ENGINE == "ruby"
+
+      ["h\u00e9llo", "hello".encode("US-ASCII"), "hello".encode("ISO-8859-1")].each do |text|
+        @db.prepare("select ?") do |stmt|
+          # The first pass fills method caches, which allocate.
+          allocations = 2.times.map do
+            before = GC.stat(:total_allocated_objects)
+            stmt.bind_param(1, text)
+            GC.stat(:total_allocated_objects) - before
+          end
+
+          assert_equal 0, allocations.last, text.encoding
+        end
+      end
+    end
+
+    def test_bind_ascii_only_text_as_utf8
+      ["US-ASCII", "ISO-8859-1", "UTF-32LE"].each do |encoding|
+        @db.prepare("select typeof(?), ?") do |stmt|
+          value = "hello".encode(encoding)
+          stmt.bind_params(value, value)
+          type, text = stmt.step
+          assert_equal "text", type
+          assert_equal "hello", text
+          assert_equal Encoding::UTF_8, text.encoding
+        end
+      end
     end
 
     def test_bind_param_int
@@ -294,6 +362,18 @@ module SQLite3
       stmt.close
     end
 
+    def test_bind_integer_at_signed_64_bit_limits
+      min = -(2**63)
+      max = 2**63 - 1
+      [min, max].each do |value|
+        assert_equal ["integer", value], @db.get_first_row("SELECT typeof(?1), ?1", [value])
+      end
+
+      [min - 1, max + 1].each do |value|
+        assert_equal ["real", value.to_f], @db.get_first_row("SELECT typeof(?1), ?1", [value])
+      end
+    end
+
     def test_bind_double
       stmt = SQLite3::Statement.new(@db, "select ?")
       stmt.bind_param(1, 2.2)
@@ -365,6 +445,21 @@ module SQLite3
       assert_equal ["foo"], r
     end
 
+    def test_step_with_a_row_of_many_columns
+      expected = Array.new(200) { |i| i.even? ? i : "column #{i}" }
+      stmt = @db.prepare("SELECT " + expected.map { |v| v.is_a?(String) ? "'#{v}'" : v }.join(", "))
+
+      GC.stress = true
+      row = stmt.step
+      GC.stress = false
+
+      assert_equal expected, row
+      assert_predicate row, :frozen?
+    ensure
+      GC.stress = false
+      stmt&.close
+    end
+
     def test_step_twice
       assert_not_nil @stmt.step
       refute_predicate @stmt, :done?
@@ -393,6 +488,30 @@ module SQLite3
       end
 
       assert_equal 0, allocations.last
+    end
+
+    def test_to_a
+      stmt = @db.prepare("select 1 union all select 2 union all select 3")
+      assert_equal [[1], [2], [3]], stmt.to_a
+      assert_predicate stmt, :done?
+      assert_equal [], stmt.to_a
+    ensure
+      stmt&.close
+    end
+
+    def test_to_a_returns_remaining_rows
+      stmt = @db.prepare("select 1 union all select 2 union all select 3")
+      assert_equal [1], stmt.step
+      rows = stmt.to_a
+      assert_equal [[2], [3]], rows
+      assert rows.all?(&:frozen?)
+    ensure
+      stmt&.close
+    end
+
+    def test_to_a_on_closed_statement
+      @stmt.close
+      assert_raises(SQLite3::Exception) { @stmt.to_a }
     end
 
     def test_column_count

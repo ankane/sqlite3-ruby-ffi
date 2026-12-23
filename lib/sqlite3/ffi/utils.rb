@@ -13,8 +13,16 @@ module SQLite3
         :stmt_deadline,
         :owner,
         :readonly,
-        :discarded
-      )
+        :discarded,
+        :deserializing,
+        :backups,
+        :refs
+      ) do
+        def initialize(*)
+          super
+          self.deserializing ||= 0
+        end
+      end
 
     def self.sqlite3val2rb(val)
       case CApi.sqlite3_value_type(val)
@@ -87,6 +95,9 @@ module SQLite3
     end
 
     INT_MAX = 2**31 - 1
+
+    INT64_MIN = -(2**63)
+    INT64_MAX = 2**63 - 1
 
     def self.rstring_lenint(obj)
       n = obj.bytesize
